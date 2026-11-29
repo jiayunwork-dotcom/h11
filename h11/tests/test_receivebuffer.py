@@ -84,6 +84,39 @@ def test_receivebuffer() -> None:
     assert bytes(b) == b"trailing"
 
 
+def test_receivebuffer_next_line_allowing_lf() -> None:
+    b = ReceiveBuffer()
+
+    # Nothing complete yet.
+    assert b.maybe_extract_next_line_allowing_lf() is None
+    assert bytes(b) == b""
+
+    # CRLF-terminated line has both terminator bytes stripped.
+    b += b"abc\r"
+    assert b.maybe_extract_next_line_allowing_lf() is None
+    b += b"\ndef"
+    assert b.maybe_extract_next_line_allowing_lf() == b"abc"
+
+    # A bare LF is accepted as a terminator too (used by the trailer reader
+    # to preserve the parser's historical bare-LF tolerance).
+    b += b"\nghi\r\n"
+    assert b.maybe_extract_next_line_allowing_lf() == b"def"
+    assert b.maybe_extract_next_line_allowing_lf() == b"ghi"
+    assert bytes(b) == b""
+
+
+def test_receivebuffer_next_line_allowing_lf_split_across_feeds() -> None:
+    # Every byte-by-byte split of a CRLF line must still return the line
+    # without any terminator characters attached.
+    b = ReceiveBuffer()
+    for ch in b"field: value\r\n":
+        b += bytes([ch])
+        if ch != 0x0A:
+            assert b.maybe_extract_next_line_allowing_lf() is None
+    assert b.maybe_extract_next_line_allowing_lf() == b"field: value"
+    assert bytes(b) == b""
+
+
 @pytest.mark.parametrize(
     "data",
     [

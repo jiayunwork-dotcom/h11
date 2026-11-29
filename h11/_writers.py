@@ -7,11 +7,12 @@
 # - a writer
 # - or, for body writers, a dict of framin-dependent writer factories
 
-from typing import Any, Callable, Dict, List, Tuple, Type, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
 from ._events import Data, EndOfMessage, Event, InformationalResponse, Request, Response
 from ._headers import Headers
 from ._state import CLIENT, IDLE, SEND_BODY, SEND_RESPONSE, SERVER
+from ._trailers import TrailerPolicy
 from ._util import LocalProtocolError, Sentinel
 
 __all__ = ["WRITERS"]
@@ -60,6 +61,9 @@ def write_any_response(
 
 
 class BodyWriter:
+    def __init__(self, trailer_policy: Optional[TrailerPolicy] = None) -> None:
+        self._trailer_policy = trailer_policy
+
     def __call__(self, event: Event, write: Writer) -> None:
         if type(event) is Data:
             self.send_data(event.data, write)
@@ -67,6 +71,13 @@ class BodyWriter:
             self.send_eom(event.headers, write)
         else:  # pragma: no cover
             assert False
+
+    def _check_trailer_policy(self, headers: Headers) -> None:
+        # Validate everything before any trailer bytes are written, so a
+        # LocalProtocolError never leaves a half-sent trailer section on the
+        # wire. The same policy object is used on the receive path.
+        if self._trailer_policy is not None:
+            self._trailer_policy._validator().check_all(headers)
 
     def send_data(self, data: bytes, write: Writer) -> None:
         pass
@@ -82,7 +93,12 @@ class BodyWriter:
 # sendfile(2).
 #
 class ContentLengthWriter(BodyWriter):
-    def __init__(self, length: int) -> None:
+    def __init__(
+        self,
+        length: int,
+        trailer_policy: Optional[TrailerPolicy] = None,
+    ) -> None:
+        super().__init__(trailer_policy)
         self._length = length
 
     def send_data(self, data: bytes, write: Writer) -> None:
@@ -109,6 +125,9 @@ class ChunkedWriter(BodyWriter):
         write(b"\r\n")
 
     def send_eom(self, headers: Headers, write: Writer) -> None:
+        # Raises LocalProtocolError on a policy violation before any of the
+        # terminating chunk or trailer bytes are emitted.
+        self._check_trailer_policy(headers)
         write(b"0\r\n")
         write_headers(headers, write)
 

@@ -177,6 +177,8 @@ Here's the complete set of events supported by h11:
 
 .. autoclass:: ConnectionClosed
 
+.. autoclass:: TrailerPolicy
+
 
 .. _state-machine:
 
@@ -601,6 +603,54 @@ cases:
   :exc:`LocalProtocolError`. If this use case is important to you, check
   :attr:`Connection.their_http_version` to confirm that the client
   speaks HTTP/1.1 before you attempt to send any trailing headers.
+
+
+.. _trailer-policy:
+
+Limiting trailer fields: ``TrailerPolicy``
+------------------------------------------
+
+Chunked messages may carry trailing header fields after the last chunk,
+delivered as the ``headers`` of an :class:`EndOfMessage`. By default h11
+applies no extra limits to them, so a field like ``Content-Length`` or
+``Host`` placed in the trailer reaches your application looking just like an
+ordinary header field. If you are implementing a proxy or any intermediary
+that validates the header section, such a field can be used to smuggle
+framing or routing decisions past your checks.
+
+Pass a :class:`TrailerPolicy` to :class:`Connection` to bound what the
+trailer section may contain::
+
+   policy = h11.TrailerPolicy(max_fields=16, max_bytes=4096)
+   conn = h11.Connection(h11.SERVER, trailer_policy=policy)
+
+The same policy object is enforced in both directions:
+
+* When *receiving* a chunked message, each trailing field is checked as it
+  arrives. A forbidden field name, too many fields, or a running name+value
+  total over ``max_bytes`` raises :exc:`RemoteProtocolError`, leaves the peer
+  in the :data:`ERROR` state, and prevents the offending
+  :class:`EndOfMessage` from being delivered. A message whose request or
+  response was already fully delivered is not rolled back, and any bytes
+  pipelined after the bad trailer are left unparsed.
+
+* When *sending*, the whole :class:`EndOfMessage` is validated before any
+  terminating chunk or trailer byte is written, so a violation raises
+  :exc:`LocalProtocolError` without leaving a half-sent trailer section on
+  the wire.
+
+``max_bytes`` counts, for each field, the byte length of its normalized
+(lowercased) name plus the byte length of its value; the ``": "`` separator,
+folding whitespace and line terminators are not counted. A trailer section
+that lands exactly on ``max_fields`` or ``max_bytes`` is accepted; exceeding
+either by one is an error. The default forbidden set is exposed as
+:data:`DEFAULT_FORBIDDEN_TRAILER_NAMES` and contains
+``content-length``, ``transfer-encoding``, ``host``, ``connection``,
+``trailer``, ``te``, ``upgrade``, ``authorization`` and
+``proxy-authorization``; comparisons are case-insensitive.
+
+When no ``trailer_policy`` is given, behavior is unchanged from earlier
+versions of h11.
 
 
 .. _keepalive-and-pipelining:

@@ -17,7 +17,18 @@
 # - or, for body readers, a dict of per-framing reader factories
 
 import re
-from typing import Any, Callable, Dict, Iterable, NoReturn, Optional, Tuple, Type, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    NoReturn,
+    Optional,
+    Tuple,
+    Type,
+    Union,
+)
 
 from ._abnf import chunk_header, header_field, request_line, status_line
 from ._events import Data, EndOfMessage, InformationalResponse, Request, Response
@@ -32,6 +43,7 @@ from ._state import (
     SEND_RESPONSE,
     SERVER,
 )
+from ._trailers import TrailerPolicy
 from ._util import LocalProtocolError, RemoteProtocolError, Sentinel, validate
 
 __all__ = ["READERS"]
@@ -146,19 +158,80 @@ chunk_header_re = re.compile(chunk_header.encode("ascii"))
 
 
 class ChunkedReader:
-    def __init__(self) -> None:
+    def __init__(self, trailer_policy: Optional[TrailerPolicy] = None) -> None:
         self._bytes_in_chunk = 0
         # After reading a chunk, we have to throw away the trailing \r\n.
         # This tracks the bytes that we need to match and throw away.
         self._bytes_to_discard = b""
         self._reading_trailer = False
+        # Trailer bookkeeping. Without a trailer_policy we keep the historical
+        # behavior: the whole trailer section is accumulated by the receive
+        # buffer and parsed in one go, with no field count/size limits.
+        self._trailer_policy = trailer_policy
+        self._trailer_validator = (
+            None if trailer_policy is None else trailer_policy._validator()
+        )
+        self._trailer_headers: List[Tuple[bytes, bytes]] = []
+        # A trailer line that started with whitespace is an obsolete line
+        # fold; we hold the previous line here so it can be extended.
+        self._trailer_pending: Optional[bytearray] = None
+
+    def _finalize_trailer_line(self, line: bytearray) -> None:
+        # Run the same field regex as the ordinary header section, then
+        # enforce the TrailerPolicy before the field is stored anywhere.
+        matches = validate(
+            header_field_re, line, "illegal header line: {!r}", bytes(line)
+        )
+        name = matches["field_name"]
+        value = matches["field_value"]
+        assert self._trailer_validator is not None
+        # A violation raises here: the field is never appended, so no
+        # EndOfMessage carrying a forbidden/over-limit field is delivered.
+        self._trailer_validator.check(name, value)
+        self._trailer_headers.append((name, value))
+
+    def _maybe_read_trailer_with_policy(
+        self, buf: ReceiveBuffer
+    ) -> Union[EndOfMessage, None]:
+        while True:
+            line = buf.maybe_extract_next_line_allowing_lf()
+            if line is None:
+                # At most one incomplete line is ever held here; complete
+                # lines are validated and their bytes discarded immediately.
+                # Bound that buffering with the policy instead of relying on
+                # the generic max_incomplete_event_size backstop. The check
+                # only counts bytes that will actually contribute to a
+                # field's name+value total, so it cannot reject a field that
+                # would fit the budget once complete.
+                assert self._trailer_validator is not None
+                if buf:
+                    self._trailer_validator.check_partial_line(bytes(buf))
+                return None
+            if not line:
+                # Blank line terminates the trailer section.
+                if self._trailer_pending is not None:
+                    self._finalize_trailer_line(self._trailer_pending)
+                    self._trailer_pending = None
+                return EndOfMessage(headers=self._trailer_headers, _parsed=True)
+            fold_match = obs_fold_re.match(line)
+            if fold_match:
+                if self._trailer_pending is None:
+                    raise LocalProtocolError("continuation line at start of headers")
+                self._trailer_pending += b" "
+                self._trailer_pending += line[fold_match.end() :]
+                continue
+            if self._trailer_pending is not None:
+                self._finalize_trailer_line(self._trailer_pending)
+            self._trailer_pending = bytearray(line)
 
     def __call__(self, buf: ReceiveBuffer) -> Union[Data, EndOfMessage, None]:
         if self._reading_trailer:
-            lines = buf.maybe_extract_lines()
-            if lines is None:
-                return None
-            return EndOfMessage(headers=list(_decode_header_lines(lines)))
+            if self._trailer_policy is None:
+                lines = buf.maybe_extract_lines()
+                if lines is None:
+                    return None
+                return EndOfMessage(headers=list(_decode_header_lines(lines)))
+            return self._maybe_read_trailer_with_policy(buf)
         if self._bytes_to_discard:
             data = buf.maybe_extract_at_most(len(self._bytes_to_discard))
             if data is None:

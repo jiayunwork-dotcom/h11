@@ -49,6 +49,9 @@ class ReceiveBuffer:
         self._data = bytearray()
         self._next_line_search = 0
         self._multiple_lines_search = 0
+        # Search offset for maybe_extract_next_line_allowing_lf, which (unlike
+        # maybe_extract_next_line) also accepts a bare "\n" terminator.
+        self._next_line_lf_search = 0
 
     def __iadd__(self, byteslike: Union[bytes, bytearray]) -> "ReceiveBuffer":
         self._data += byteslike
@@ -71,6 +74,7 @@ class ReceiveBuffer:
 
         self._next_line_search = 0
         self._multiple_lines_search = 0
+        self._next_line_lf_search = 0
 
         return out
 
@@ -100,6 +104,35 @@ class ReceiveBuffer:
         idx = partial_idx + 2
 
         return self._extract(idx)
+
+    def maybe_extract_next_line_allowing_lf(self) -> Optional[bytearray]:
+        """Extract the first line, accepting either ``\\r\\n`` or a bare
+        ``\\n`` as the line terminator.
+
+        The returned line has the terminator stripped. Returns None if no
+        complete line is buffered yet. This is used for trailer fields, where
+        the historical parser (via maybe_extract_lines) accepted bare LF.
+        """
+        # Only search in buffer space that we've not already looked at.
+        search_start_index = max(0, self._next_line_lf_search - 1)
+        partial_idx = self._data.find(b"\n", search_start_index)
+
+        if partial_idx == -1:
+            self._next_line_lf_search = len(self._data)
+            return None
+
+        if partial_idx > 0 and self._data[partial_idx - 1] == 0x0D:
+            # CRLF: strip both terminator bytes.
+            line_end = partial_idx - 1
+        else:
+            # Bare LF: strip the single terminator byte.
+            line_end = partial_idx
+
+        # Extract through the "\n" (which is at index partial_idx), then
+        # truncate the terminator off the returned copy.
+        out = self._extract(partial_idx + 1)
+        del out[line_end:]
+        return out
 
     def maybe_extract_lines(self) -> Optional[List[bytearray]]:
         """

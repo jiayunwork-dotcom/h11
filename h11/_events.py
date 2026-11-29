@@ -307,11 +307,12 @@ class Data(Event):
     __hash__ = None  # type: ignore
 
 
-# XX FIXME: "A recipient MUST ignore (or consider as an error) any fields that
-# are forbidden to be sent in a trailer, since processing them as if they were
-# present in the header section might bypass external security filters."
-# https://svn.tools.ietf.org/svn/wg/httpbis/specs/rfc7230.html#chunked.trailer.part
-# Unfortunately, the list of forbidden fields is long and vague :-/
+# RFC 7230 section 4.1.2 lists fields that are forbidden in trailers, since
+# processing a trailer copy as if it were in the header section could bypass
+# external security filters. h11 does not enforce this on EndOfMessage
+# itself -- an EndOfMessage constructed directly has no framing context -- but
+# a Connection configured with a TrailerPolicy rejects those fields on both
+# the send and receive paths.
 @dataclass(init=False, frozen=True)
 class EndOfMessage(Event):
     """The end of an HTTP message.

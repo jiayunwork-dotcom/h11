@@ -37,6 +37,7 @@ from ._state import (
     SERVER,
     SWITCHED_PROTOCOL,
 )
+from ._trailers import TrailerPolicy
 from ._util import (  # Import the internal things we need
     LocalProtocolError,
     RemoteProtocolError,
@@ -162,14 +163,32 @@ class Connection:
             exceeded, then :meth:`next_event` will raise
             :exc:`RemoteProtocolError`.
 
+        trailer_policy (Optional[TrailerPolicy]):
+            A :class:`TrailerPolicy` constraining the trailing header fields
+            of chunked messages. The same policy is enforced on trailers
+            received from the peer (violations raise
+            :exc:`RemoteProtocolError`, put the peer into the :data:`ERROR`
+            state, and prevent the offending :class:`EndOfMessage` from being
+            delivered) and on trailers you ask :meth:`send` to emit
+            (violations raise :exc:`LocalProtocolError` before any trailer
+            bytes are written). If ``None`` (the default), trailers are not
+            limited and historical behavior is preserved.
+
     """
 
     def __init__(
         self,
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
+        trailer_policy: Optional[TrailerPolicy] = None,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
+        if trailer_policy is not None and not isinstance(trailer_policy, TrailerPolicy):
+            raise TypeError(
+                "trailer_policy must be a h11.TrailerPolicy or None, "
+                f"not {type(trailer_policy).__name__}"
+            )
+        self._trailer_policy = trailer_policy
         # State and role tracking
         if our_role not in (CLIENT, SERVER):
             raise ValueError(f"expected CLIENT or SERVER, not {our_role!r}")
@@ -331,6 +350,12 @@ class Connection:
             framing_type, args = _body_framing(
                 cast(bytes, self._request_method), cast(Union[Request, Response], event)
             )
+            if framing_type == "chunked":
+                # Chunked framing is the only one that carries trailer fields,
+                # so it is the only one the policy is handed to.
+                return io_dict[SEND_BODY][framing_type](  # type: ignore[index,misc]
+                    *args, trailer_policy=self._trailer_policy
+                )
             return io_dict[SEND_BODY][framing_type](*args)  # type: ignore[index]
         else:
             # General case: the io_dict just has the appropriate reader/writer
