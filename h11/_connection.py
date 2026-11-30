@@ -1,9 +1,13 @@
 # This contains the main Connection class. Everything in h11 revolves around
 # this.
+import math
+import time
+from collections import deque
 from typing import (
     Any,
     Callable,
     cast,
+    Deque,
     Dict,
     List,
     Optional,
@@ -32,6 +36,7 @@ from ._state import (
     ConnectionState,
     DONE,
     ERROR,
+    IDLE,
     MIGHT_SWITCH_PROTOCOL,
     SEND_BODY,
     SERVER,
@@ -68,6 +73,67 @@ class PAUSED(Sentinel, metaclass=Sentinel):
 # - IIS: 16 * 1024
 # - Apache: <8 KiB per line>
 DEFAULT_MAX_INCOMPLETE_EVENT_SIZE = 16 * 1024
+
+
+class _ArrivalTracker:
+    """Remembers when the unconsumed bytes in the receive buffer arrived.
+
+    The buffer holds unconsumed bytes in arrival order, and this tracker keeps
+    a parallel queue of ``(count, timestamp)`` segments describing those same
+    bytes, so the sum of the segment counts always equals the buffer length.
+    Every non-empty :meth:`Connection.receive_data` call is stamped with the
+    clock's current value, so all the bytes in one batch share a single
+    arrival time.
+
+    Timestamps come from a user-supplied monotonic clock; this object never
+    interprets them beyond subtracting an earlier one from a later one.
+    """
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        # Each entry is (number of bytes, arrival timestamp).
+        self._arrivals: Deque[Tuple[int, float]] = deque()
+
+    def record(self, count: int) -> None:
+        """Stamp ``count`` newly buffered bytes with the current time."""
+        if count <= 0:
+            return
+        now = self._clock()
+        # Adjacent segments from batches that arrived at the same clock value
+        # could be merged, but keeping them separate is harmless and simpler.
+        self._arrivals.append((count, now))
+
+    def consume(self, count: int) -> Optional[Tuple[float, float]]:
+        """Drop the bookkeeping for ``count`` consumed bytes.
+
+        Returns the arrival timestamps of the first and the last consumed
+        byte, or ``None`` if no bytes were consumed. Segments that are only
+        partially consumed stay queued with their remaining byte count.
+        """
+        if count <= 0 or not self._arrivals:
+            return None
+        first_timestamp = self._arrivals[0][1]
+        remaining = count
+        last_timestamp = first_timestamp
+        while remaining > 0:
+            seg_count, seg_time = self._arrivals[0]
+            last_timestamp = seg_time
+            if seg_count <= remaining:
+                remaining -= seg_count
+                self._arrivals.popleft()
+            else:
+                self._arrivals[0] = (seg_count - remaining, seg_time)
+                remaining = 0
+        return first_timestamp, last_timestamp
+
+    def first_arrival_time(self) -> Optional[float]:
+        """Arrival time of the oldest still-buffered byte, if any."""
+        if not self._arrivals:
+            return None
+        return self._arrivals[0][1]
+
+    def __len__(self) -> int:
+        return sum(count for count, _ in self._arrivals)
 
 
 # RFC 7230's rules for connection lifecycles:
@@ -174,6 +240,31 @@ class Connection:
             bytes are written). If ``None`` (the default), trailers are not
             limited and historical behavior is preserved.
 
+        request_head_timeout (Optional[float]):
+            Only valid on server connections. The maximum time, in seconds,
+            that h11 will allow between the arrival of the first byte of a
+            request line and the arrival of the last byte of the blank line
+            that terminates that request's header section. A header section
+            whose arrival takes exactly this long is still accepted; only a
+            strictly longer time is a timeout. A timeout makes
+            :meth:`next_event` raise :exc:`RemoteProtocolError` with an
+            :attr:`~h11.RemoteProtocolError.error_status_hint` of 408 and puts
+            the peer into the :data:`ERROR` state. Must be ``None`` (the
+            default, which disables the check) or a finite positive number;
+            booleans are rejected even though they are numeric. Message
+            bodies, chunked trailer fields, and any data left in
+            :attr:`trailing_data` after a protocol switch are not timed.
+
+        clock (Optional[Callable[[], float]]):
+            A zero-argument callable returning monotonically increasing
+            seconds, used to measure arrival times when
+            ``request_head_timeout`` is set. Defaults to
+            :func:`time.monotonic`. It is only consulted when a non-empty
+            chunk is handed to :meth:`receive_data` (or
+            :meth:`next_event` checks whether an incomplete header section has
+            overrun its budget), so injecting a fake clock makes the timeout
+            deterministic in tests.
+
     """
 
     def __init__(
@@ -181,6 +272,8 @@ class Connection:
         our_role: Type[Sentinel],
         max_incomplete_event_size: int = DEFAULT_MAX_INCOMPLETE_EVENT_SIZE,
         trailer_policy: Optional[TrailerPolicy] = None,
+        request_head_timeout: Optional[float] = None,
+        clock: Optional[Callable[[], float]] = None,
     ) -> None:
         self._max_incomplete_event_size = max_incomplete_event_size
         if trailer_policy is not None and not isinstance(trailer_policy, TrailerPolicy):
@@ -193,6 +286,36 @@ class Connection:
         if our_role not in (CLIENT, SERVER):
             raise ValueError(f"expected CLIENT or SERVER, not {our_role!r}")
         self.our_role = our_role
+        # Request-head timeouts are only meaningful for peers sending us
+        # requests, i.e. when we are the server.
+        if request_head_timeout is not None:
+            if our_role is CLIENT:
+                raise ValueError(
+                    "request_head_timeout is only supported on SERVER "
+                    "connections, not CLIENT connections"
+                )
+            # bool is a subclass of int, so reject it explicitly before the
+            # numeric checks.
+            if isinstance(request_head_timeout, bool) or not isinstance(
+                request_head_timeout, (int, float)
+            ):
+                raise ValueError(
+                    "request_head_timeout must be None or a finite positive "
+                    f"number, not {request_head_timeout!r}"
+                )
+            if not math.isfinite(request_head_timeout) or request_head_timeout <= 0:
+                raise ValueError(
+                    "request_head_timeout must be None or a finite positive "
+                    f"number, not {request_head_timeout!r}"
+                )
+        self._request_head_timeout = request_head_timeout
+        if clock is None:
+            clock = time.monotonic
+        self._clock = clock
+        # Arrival times are only worth recording while a timeout is armed.
+        self._arrivals: Optional[_ArrivalTracker] = (
+            _ArrivalTracker(clock) if request_head_timeout is not None else None
+        )
         self.their_role: Type[Sentinel]
         if our_role is CLIENT:
             self.their_role = SERVER
@@ -428,9 +551,56 @@ class Connection:
         if data:
             if self._receive_buffer_closed:
                 raise RuntimeError("received close, then received more data?")
+            # Every non-empty chunk is one arrival: all of its bytes are
+            # treated as having reached us at the same instant.
+            if self._arrivals is not None:
+                self._arrivals.record(len(data))
             self._receive_buffer += data
         else:
             self._receive_buffer_closed = True
+
+    def _check_complete_request_head_timeout(
+        self, arrival_span: Optional[Tuple[float, float]]
+    ) -> None:
+        # A header section that arrived in full is judged purely on the gap
+        # between its first and last byte: equal to the budget is fine, only a
+        # strictly larger gap counts as a timeout. Delivering it to the
+        # application later does not matter.
+        if (
+            self._request_head_timeout is None
+            or self.their_role is not CLIENT
+            or self.their_state is not IDLE
+            or arrival_span is None
+        ):
+            return
+        first_arrival, last_arrival = arrival_span
+        if last_arrival - first_arrival > self._request_head_timeout:
+            raise RemoteProtocolError(
+                "request head did not arrive within "
+                f"{self._request_head_timeout} seconds",
+                error_status_hint=408,
+            )
+
+    def _check_incomplete_request_head_timeout(self) -> None:
+        # The request-line/headers reader wants more bytes and we already
+        # have part of this request's head. Measure from the first byte of the
+        # head until now; no first byte yet means the clock has not started.
+        if (
+            self._request_head_timeout is None
+            or self._arrivals is None
+            or self.their_role is not CLIENT
+            or self.their_state is not IDLE
+        ):
+            return
+        first_arrival = self._arrivals.first_arrival_time()
+        if first_arrival is None:
+            return
+        if self._clock() - first_arrival > self._request_head_timeout:
+            raise RemoteProtocolError(
+                "timed out while waiting for request head "
+                f"({self._request_head_timeout} seconds)",
+                error_status_hint=408,
+            )
 
     def _extract_next_receive_event(
         self,
@@ -445,19 +615,33 @@ class Connection:
         if state is MIGHT_SWITCH_PROTOCOL or state is SWITCHED_PROTOCOL:
             return PAUSED
         assert self._reader is not None
-        event = self._reader(self._receive_buffer)
-        if event is None:
-            if not self._receive_buffer and self._receive_buffer_closed:
-                # In some unusual cases (basically just HTTP/1.0 bodies), EOF
-                # triggers an actual protocol event; in that case, we want to
-                # return that event, and then the state will change and we'll
-                # get called again to generate the actual ConnectionClosed().
-                if hasattr(self._reader, "read_eof"):
-                    event = self._reader.read_eof()
-                else:
-                    event = ConnectionClosed()
+        buffered_before = len(self._receive_buffer)
+        try:
+            event = self._reader(self._receive_buffer)
+            if event is None:
+                if not self._receive_buffer and self._receive_buffer_closed:
+                    # In some unusual cases (basically just HTTP/1.0 bodies),
+                    # EOF triggers an actual protocol event; in that case, we
+                    # want to return that event, and then the state will change
+                    # and we'll get called again to generate the actual
+                    # ConnectionClosed().
+                    if hasattr(self._reader, "read_eof"):
+                        event = self._reader.read_eof()
+                    else:
+                        event = ConnectionClosed()
+        finally:
+            # Keep the arrival records in lockstep with the buffer no matter
+            # what the reader did -- including raising after consuming bytes
+            # (e.g. an empty request line). Consumed bytes drop out of both;
+            # pipelined bytes keep their original arrival times.
+            arrival_span: Optional[Tuple[float, float]] = None
+            if self._arrivals is not None:
+                consumed = buffered_before - len(self._receive_buffer)
+                arrival_span = self._arrivals.consume(consumed)
         if event is None:
             event = NEED_DATA
+        elif event is not PAUSED:
+            self._check_complete_request_head_timeout(arrival_span)
         return event  # type: ignore[no-any-return]
 
     def next_event(self) -> Union[Event, Type[NEED_DATA], Type[PAUSED]]:
@@ -517,6 +701,9 @@ class Connection:
                     # We're still trying to complete some event, but that's
                     # never going to happen because no more data is coming
                     raise RemoteProtocolError("peer unexpectedly closed connection")
+                # Size and EOF errors above keep their original reporting;
+                # only then does the head-arrival timeout get a say.
+                self._check_incomplete_request_head_timeout()
             return event
         except BaseException as exc:
             self._process_error(self.their_role)

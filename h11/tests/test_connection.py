@@ -1,4 +1,4 @@
-from typing import Any, cast, Dict, List, Optional, Tuple, Type
+from typing import Any, Callable, cast, Dict, List, Optional, Tuple, Type
 
 import pytest
 
@@ -25,6 +25,19 @@ from .._state import (
 )
 from .._util import LocalProtocolError, RemoteProtocolError, Sentinel
 from .helpers import ConnectionPair, get_all_events, receive_and_get
+
+
+class FakeClock:
+    """A controllable stand-in for ``time.monotonic()``."""
+
+    def __init__(self, start: float = 0.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
 
 def test__keep_alive() -> None:
@@ -1118,3 +1131,483 @@ def test_special_exceptions_for_lost_connection_in_message_body() -> None:
     with pytest.raises(RemoteProtocolError) as excinfo:
         c.next_event()
     assert "incomplete chunked read" in str(excinfo.value)
+
+
+# Server-side configuration example for the request-head arrival timeout.
+def test_request_head_timeout_server_configuration() -> None:
+    # The timeout is expressed in seconds; the default clock is
+    # time.monotonic and needs no configuration.
+    import time
+
+    c = Connection(SERVER, request_head_timeout=30)
+    assert c._request_head_timeout == 30
+    assert c._clock is time.monotonic
+    assert c._arrivals is not None
+
+    # A custom clock can be injected for deterministic tests.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=30, clock=clock)
+    assert c._clock is clock
+
+    # With no timeout configured, no arrival bookkeeping exists and behavior
+    # is unchanged.
+    c = Connection(SERVER)
+    assert c._request_head_timeout is None
+    assert c._arrivals is None
+    c = Connection(SERVER, request_head_timeout=None, clock=clock)
+    assert c._arrivals is None
+
+
+@pytest.mark.parametrize(
+    "bad_timeout", [0, -1, -0.5, float("inf"), float("-inf"), float("nan")]
+)
+def test_request_head_timeout_rejects_non_finite_positive_numbers(
+    bad_timeout: float,
+) -> None:
+    with pytest.raises(ValueError):
+        Connection(SERVER, request_head_timeout=bad_timeout)
+
+
+@pytest.mark.parametrize("bad_timeout", [True, False])
+def test_request_head_timeout_rejects_bools(bad_timeout: bool) -> None:
+    # bool is a numeric type, but a boolean timeout makes no sense.
+    with pytest.raises(ValueError):
+        Connection(SERVER, request_head_timeout=bad_timeout)
+
+
+@pytest.mark.parametrize("bad_timeout", ["10", b"10", 5j, [10], None])
+def test_request_head_timeout_type_validation(bad_timeout: Any) -> None:
+    if bad_timeout is None:
+        # None is the valid "disabled" sentinel.
+        Connection(SERVER, request_head_timeout=bad_timeout)
+    else:
+        with pytest.raises(ValueError):
+            Connection(SERVER, request_head_timeout=bad_timeout)
+
+
+def test_request_head_timeout_rejected_on_client_connections() -> None:
+    with pytest.raises(ValueError):
+        Connection(CLIENT, request_head_timeout=10)
+    # Even passing a clock along doesn't change this.
+    with pytest.raises(ValueError):
+        Connection(CLIENT, request_head_timeout=10, clock=FakeClock())
+
+
+def test_request_head_timeout_incomplete_head() -> None:
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+
+    # With no first byte received, the clock has not started however long we
+    # wait.
+    clock.advance(1000)
+    assert c.next_event() is NEED_DATA
+
+    # First bytes of the request line arrive.
+    c.receive_data(b"GET / HTTP/1.1\r\n")
+    assert c.next_event() is NEED_DATA
+
+    # Exactly the budget later, we are still willing to wait.
+    clock.advance(10)
+    assert c.next_event() is NEED_DATA
+
+    # Strictly more than the budget later without a terminating blank line:
+    # 408, peer goes to ERROR, and nothing is delivered.
+    clock.advance(0.0001)
+    with pytest.raises(RemoteProtocolError) as excinfo:
+        c.next_event()
+    assert excinfo.value.error_status_hint == 408
+    assert c.their_state is ERROR
+
+    # The remainder of this request, and any later requests, can never be
+    # delivered.
+    c.receive_data(b"Host: example.com\r\n\r\nGET /next HTTP/1.1\r\n\r\n")
+    with pytest.raises(RemoteProtocolError):
+        c.next_event()
+
+
+def test_request_head_timeout_no_first_byte_never_times_out() -> None:
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=1, clock=clock)
+    for _ in range(5):
+        clock.advance(100)
+        assert c.next_event() is NEED_DATA
+    # Once bytes actually show up, timing starts from that arrival.
+    c.receive_data(b"GET / HTTP/1.1\r\nHost: a\r\n")
+    clock.advance(1.0001)
+    c.receive_data(b"\r\n")
+    with pytest.raises(RemoteProtocolError) as excinfo:
+        c.next_event()
+    assert excinfo.value.error_status_hint == 408
+
+
+def test_request_head_timeout_complete_head_boundary() -> None:
+    # A complete head is judged only on the gap between its first and last
+    # byte: equal to the budget is accepted, strictly over is rejected.
+    for elapsed, should_pass in [(10, True), (9.9999, True), (10.0001, False)]:
+        clock = FakeClock()
+        c = Connection(SERVER, request_head_timeout=10, clock=clock)
+        c.receive_data(b"GET / HTTP/1.1\r\nHost: a.com\r\n")
+        clock.advance(elapsed)
+        c.receive_data(b"\r\n")
+        if should_pass:
+            assert type(c.next_event()) is Request
+            assert type(c.next_event()) is EndOfMessage
+        else:
+            with pytest.raises(RemoteProtocolError) as excinfo:
+                c.next_event()
+            assert excinfo.value.error_status_hint == 408
+            assert c.their_state is ERROR
+
+
+def test_request_head_timeout_application_reading_late_is_on_time() -> None:
+    # A head collected on time stays valid even if the application only gets
+    # around to calling next_event() much later.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    c.receive_data(b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n")
+    clock.advance(99999)
+    assert type(c.next_event()) is Request
+    assert type(c.next_event()) is EndOfMessage
+
+
+def test_request_head_timeout_whole_head_in_one_batch_is_one_instant() -> None:
+    # Every non-empty receive_data() call counts as a single arrival moment,
+    # however many bytes it carries. A tiny timeout cannot fire within a
+    # batch.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=0.0001, clock=clock)
+    head = b"GET / HTTP/1.1\r\nHost: a.com\r\nX-Large: " + b"z" * 1000 + b"\r\n\r\n"
+    c.receive_data(head)
+    assert type(c.next_event()) is Request
+    assert type(c.next_event()) is EndOfMessage
+
+
+def test_request_head_timeout_byte_at_a_time_chunking() -> None:
+    # Mirrors the byte-at-a-time receive-buffer/IO chunking fixtures used in
+    # test_io.py: feed the head one byte per batch and check the boundary
+    # semantics against the clock.
+    head = b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n"
+
+    # Each byte exactly one second apart, budget equal to the total span:
+    # the first-to-last gap equals the budget, so it passes.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=len(head) - 1, clock=clock)
+    for i, byte in enumerate(head):
+        c.receive_data(bytes([byte]))
+        if i < len(head) - 1:
+            assert c.next_event() is NEED_DATA
+        clock.advance(1)
+    assert type(c.next_event()) is Request
+
+    # Same feeding pattern, budget one second shorter than the span: fails.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=len(head) - 2, clock=clock)
+    with pytest.raises(RemoteProtocolError) as excinfo:
+        for byte in head:
+            c.receive_data(bytes([byte]))
+            c.next_event()
+            clock.advance(1)
+    assert excinfo.value.error_status_hint == 408
+    assert c.their_state is ERROR
+
+
+def test_request_head_timeout_preserves_pipelined_arrival_times() -> None:
+    # Same shape as test_pipelining, with a timeout armed.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    c.receive_data(
+        b"GET /1 HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\n\r\n"
+        b"12345"
+        b"GET /2 HTTP/1.1\r\nHost: a.com\r\n\r\n"
+    )
+    assert get_all_events(c) == [
+        Request(
+            method="GET",
+            target="/1",
+            headers=[("Host", "a.com"), ("Content-Length", "5")],
+        ),
+        Data(data=b"12345"),
+        EndOfMessage(),
+    ]
+
+    # While the previous cycle is still open, the buffered next request must
+    # not be reported as timed out -- next_event() stays PAUSED however long
+    # the application dawdles.
+    clock.advance(99999)
+    assert c.next_event() is PAUSED
+
+    c.send(Response(status_code=200, headers=[]))
+    c.send(EndOfMessage())
+    c.start_next_cycle()
+
+    # After the cycle rollover, request 2 is parsed using its original
+    # arrival time, not the time of start_next_cycle().
+    assert get_all_events(c) == [
+        Request(method="GET", target="/2", headers=[("Host", "a.com")]),
+        EndOfMessage(),
+    ]
+
+
+def test_request_head_timeout_pipelined_next_request_can_still_overrun() -> None:
+    # A complete first request plus the *incomplete* head of a second one; the
+    # second head keeps its own arrival time across the PAUSED/cycle boundary.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    c.receive_data(
+        b"GET /1 HTTP/1.1\r\nHost: a.com\r\n\r\n" b"GET /2 HTTP/1.1\r\nHost: a.com\r\n"
+    )
+    assert get_all_events(c) == [
+        Request(method="GET", target="/1", headers=[("Host", "a.com")]),
+        EndOfMessage(),
+    ]
+    assert c.next_event() is PAUSED
+    c.send(Response(status_code=200, headers=[]))
+    c.send(EndOfMessage())
+    c.start_next_cycle()
+
+    # The second head's first byte arrived at t=0; the budget starts there.
+    assert c.next_event() is NEED_DATA
+    clock.advance(10)
+    assert c.next_event() is NEED_DATA
+    clock.advance(0.0001)
+    with pytest.raises(RemoteProtocolError) as excinfo:
+        c.next_event()
+    assert excinfo.value.error_status_hint == 408
+    assert c.their_state is ERROR
+
+
+def test_request_head_timeout_batch_finishing_body_and_starting_next_head() -> None:
+    # One receive_data() call can complete the previous message body and
+    # begin the next request's head; the new head is timed on its own first
+    # byte.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    c.receive_data(b"POST /1 HTTP/1.1\r\nHost: a.com\r\nContent-Length: 5\r\n\r\n")
+    assert type(c.next_event()) is Request
+    clock.advance(5)
+    c.receive_data(b"12345GET /2 HTTP/1.1\r\nHost: a.com\r\n")
+    assert type(c.next_event()) is Data
+    assert type(c.next_event()) is EndOfMessage
+    assert c.next_event() is PAUSED
+    c.send(Response(status_code=200, headers=[]))
+    c.send(EndOfMessage())
+    c.start_next_cycle()
+
+    # Head 2 began at t=5, not t=0.
+    assert c.next_event() is NEED_DATA
+    clock.advance(10)  # t=15: exactly the budget -> still fine
+    assert c.next_event() is NEED_DATA
+    clock.advance(0.0001)  # strictly over
+    with pytest.raises(RemoteProtocolError) as excinfo:
+        c.next_event()
+    assert excinfo.value.error_status_hint == 408
+
+
+def test_request_head_timeout_does_not_time_bodies() -> None:
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    c.receive_data(b"POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 100\r\n\r\n")
+    assert type(c.next_event()) is Request
+    c.receive_data(b"x" * 10)
+    assert c.next_event() == Data(data=b"x" * 10)
+    # An arbitrarily long stall waiting for the rest of the body is fine.
+    clock.advance(99999)
+    assert c.next_event() is NEED_DATA
+    c.receive_data(b"y" * 90)
+    assert c.next_event() == Data(data=b"y" * 90)
+    assert type(c.next_event()) is EndOfMessage
+
+
+def test_request_head_timeout_does_not_time_chunked_trailers() -> None:
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    c.receive_data(
+        b"POST / HTTP/1.1\r\nHost: a.com\r\nTransfer-Encoding: chunked\r\n\r\n"
+    )
+    assert type(c.next_event()) is Request
+    c.receive_data(b"3\r\nabc\r\n0\r\n")
+    assert type(c.next_event()) is Data
+    # Trailing header fields are outside the request-head timing window.
+    clock.advance(99999)
+    assert c.next_event() is NEED_DATA
+    c.receive_data(b"Some: trailer\r\n\r\n")
+    event = c.next_event()
+    assert type(event) is EndOfMessage
+    assert event.headers == [(b"some", b"trailer")]
+
+
+def test_request_head_timeout_does_not_time_switched_protocol_data() -> None:
+    # Reuses the protocol-switch flow from test_protocol_switch.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    c.receive_data(
+        b"CONNECT example.com:443 HTTP/1.1\r\n"
+        b"Host: foo\r\nContent-Length: 1\r\n\r\n1"
+    )
+    assert type(c.next_event()) is Request
+    assert c.next_event() == Data(data=b"1")
+    assert type(c.next_event()) is EndOfMessage
+    assert c.next_event() is PAUSED
+    c.send(Response(status_code=200, headers=[(b"transfer-encoding", b"chunked")]))
+    assert c.their_state is SWITCHED_PROTOCOL
+
+    # Whatever the peer sends after the switch lives in trailing_data and is
+    # never subject to the head timeout.
+    c.receive_data(b"\x16\x03\x03raw tunnel bytes")
+    clock.advance(99999)
+    assert c.next_event() is PAUSED
+    assert c.trailing_data == (b"\x16\x03\x03raw tunnel bytes", False)
+
+
+def test_request_head_timeout_might_switch_trailing_data_kept() -> None:
+    # While MIGHT_SWITCH_PROTOCOL, data pipelined behind the request pauses
+    # and must not be timed; if the switch is denied it parses afterwards
+    # using the original arrival time.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    c.receive_data(
+        b"CONNECT example.com:443 HTTP/1.1\r\n"
+        b"Host: foo\r\nContent-Length: 1\r\n\r\n1"
+    )
+    assert type(c.next_event()) is Request
+    assert c.next_event() == Data(data=b"1")
+    assert type(c.next_event()) is EndOfMessage
+    c.receive_data(b"GET / HTTP/1.0\r\n\r\n")
+    clock.advance(99999)
+    assert c.next_event() is PAUSED
+    c.send(Response(status_code=404, headers=[(b"transfer-encoding", b"chunked")]))
+    c.send(EndOfMessage())
+    c.start_next_cycle()
+    assert get_all_events(c) == [
+        Request(method="GET", target="/", headers=[], http_version="1.0"),
+        EndOfMessage(),
+    ]
+
+
+def test_request_head_timeout_keeps_original_error_precedence() -> None:
+    clock = FakeClock()
+
+    # EOF while an incomplete head is pending: the original
+    # unexpected-EOF error wins, not a 408.
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    c.receive_data(b"GET /")
+    clock.advance(99999)
+    c.receive_data(b"")
+    with pytest.raises(RemoteProtocolError) as excinfo:
+        c.next_event()
+    assert excinfo.value.error_status_hint != 408
+
+    # Oversized head: the 431 size error wins over the timeout.
+    clock = FakeClock()
+    c = Connection(
+        SERVER, request_head_timeout=10, max_incomplete_event_size=50, clock=clock
+    )
+    c.receive_data(b"GET / HTTP/1.1\r\nBig: " + b"a" * 200)
+    clock.advance(99999)
+    with pytest.raises(RemoteProtocolError) as excinfo:
+        c.next_event()
+    assert excinfo.value.error_status_hint == 431
+
+    # Malformed data: the 400 format error wins.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    c.receive_data(b"\x00")
+    clock.advance(99999)
+    with pytest.raises(RemoteProtocolError) as excinfo:
+        c.next_event()
+    assert excinfo.value.error_status_hint == 400
+
+
+def test_request_head_timeout_does_not_leak_arrival_records() -> None:
+    # Consumed bytes must not leave timing records behind, even over many
+    # keep-alive cycles.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    assert c._arrivals is not None
+    for _ in range(25):
+        c.receive_data(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        assert type(c.next_event()) is Request
+        assert type(c.next_event()) is EndOfMessage
+        c.send(Response(status_code=200, headers=[]))
+        c.send(EndOfMessage())
+        c.start_next_cycle()
+        assert len(c._arrivals) == 0
+
+    # Partial consumption keeps exactly the unconsumed bytes' bookkeeping.
+    c.receive_data(
+        b"GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc"
+        b"GET /next HTTP/1.1\r\n"
+    )
+    assert type(c.next_event()) is Request
+    assert c.next_event() == Data(data=b"abc")
+    assert type(c.next_event()) is EndOfMessage
+    assert c.next_event() is PAUSED
+    assert len(c._arrivals) == len(b"GET /next HTTP/1.1\r\n")
+
+
+def test_request_head_timeout_disabled_by_default() -> None:
+    # Without the argument, waiting forever on a partial head behaves exactly
+    # as it did before: NEED_DATA, no clock, no error.
+    c = Connection(SERVER)
+    c.receive_data(b"GET / HTTP/1.1\r\n")
+    for _ in range(3):
+        assert c.next_event() is NEED_DATA
+    c.receive_data(b"Host: a\r\n\r\n")
+    assert type(c.next_event()) is Request
+    assert type(c.next_event()) is EndOfMessage
+
+
+def test_request_head_timeout_with_real_monotonic_clock() -> None:
+    # Integration-ish check that the default time.monotonic clock wires
+    # through correctly with an effectively unreachable timeout.
+    c = Connection(SERVER, request_head_timeout=3600)
+    c.receive_data(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert type(c.next_event()) is Request
+    assert type(c.next_event()) is EndOfMessage
+
+
+def test_request_head_timeout_arrival_records_survive_reader_errors() -> None:
+    # A reader can consume buffer bytes and *then* raise (e.g. an empty
+    # request line). The arrival bookkeeping must stay aligned with the
+    # buffer even on those error paths.
+    def assert_bookkeeping_matches(c: Connection) -> None:
+        assert c._arrivals is not None
+        assert len(c._arrivals) == len(c._receive_buffer)
+
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    c.receive_data(b"\r\n")
+    with pytest.raises(RemoteProtocolError):
+        c.next_event()
+    assert c.their_state is ERROR
+    assert_bookkeeping_matches(c)
+    assert len(c._receive_buffer) == 0
+
+    # Same story with a head the reader extracts in full and then rejects:
+    # whatever bytes it consumed (here all of them) have their records
+    # retired too.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    payload = b"\x00GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+    c.receive_data(payload)
+    with pytest.raises(RemoteProtocolError):
+        c.next_event()
+    assert c.their_state is ERROR
+    assert_bookkeeping_matches(c)
+    assert len(c._receive_buffer) == 0
+
+    # And the case the buffer/IO fuzzing found: the reader extracts and
+    # discards the blank line, then raises "no request line received", while
+    # pipelined bytes remain behind. The discarded bytes' records go away
+    # and the survivors keep theirs.
+    clock = FakeClock()
+    c = Connection(SERVER, request_head_timeout=10, clock=clock)
+    trailing = b"GET /next HTTP/1.1\r\n\r\n"
+    c.receive_data(b"\r\n" + trailing)
+    with pytest.raises(RemoteProtocolError) as excinfo:
+        c.next_event()
+    assert excinfo.value.error_status_hint == 400
+    assert c.their_state is ERROR
+    assert_bookkeeping_matches(c)
+    assert len(c._receive_buffer) == len(trailing)
+    assert bytes(c._receive_buffer) == trailing

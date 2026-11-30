@@ -653,6 +653,66 @@ When no ``trailer_policy`` is given, behavior is unchanged from earlier
 versions of h11.
 
 
+.. _request-head-timeout:
+
+Limiting request-head arrival time: ``request_head_timeout``
+-------------------------------------------------------------
+
+A server that waits forever for a client to finish sending a request line
+and header fields is easy to tie up with a slow-loris style connection:
+the peer dribbles out a byte every so often and holds a worker hostage.
+Pass ``request_head_timeout`` to a server-side :class:`Connection` to cap
+how long h11 will allow a request's head to take to arrive::
+
+   conn = h11.Connection(h11.SERVER, request_head_timeout=10)
+
+The value is a number of seconds, and must be either ``None`` (the
+default, which disables the check) or a finite positive number -- booleans
+are rejected even though they are numeric, and a non-``None`` timeout on a
+:data:`CLIENT` connection raises :exc:`ValueError`. Time is measured with a
+monotonic clock; pass your own zero-argument callable returning seconds as
+``clock`` to override the default :func:`time.monotonic`, which is handy in
+tests::
+
+   conn = h11.Connection(h11.SERVER, request_head_timeout=10, clock=my_clock)
+
+The window runs from the arrival of the first byte of the request line
+until the arrival of the last byte of the blank line that terminates the
+header section:
+
+* Every non-empty :meth:`Connection.receive_data` call counts as one
+  arrival instant, however many bytes it carries, so a complete head
+  delivered in a single batch can never time out regardless of how small
+  the timeout is.
+* A head that is already fully buffered is judged purely on the gap
+  between its first and last byte. Taking exactly the configured number
+  of seconds is accepted; only a strictly longer gap is a timeout. It
+  therefore does not matter how much later the application actually calls
+  :meth:`Connection.next_event`.
+* If :meth:`Connection.next_event` is still waiting for more head bytes
+  after part of the head has arrived, the elapsed time is measured from
+  that first byte until the current moment. Again, equality is allowed and
+  only a strict overrun fails. Before any byte of the request has arrived
+  no time is counted at all.
+
+On a timeout, :meth:`Connection.next_event` raises
+:exc:`RemoteProtocolError` whose
+:attr:`~h11.RemoteProtocolError.error_status_hint` is 408, the peer moves
+to the :data:`ERROR` state, and neither the timed-out request nor any
+later request on the connection is delivered. Existing format,
+header-size (431) and unexpected-EOF errors keep their usual status codes
+and take precedence when they apply first.
+
+Only request heads are timed. Message bodies, the trailing header fields
+of chunked messages, and the bytes exposed through
+:attr:`Connection.trailing_data` after a protocol switch are not. Bytes
+pipelined behind the in-flight request keep their original arrival times:
+while :meth:`Connection.next_event` returns :data:`PAUSED` waiting for the
+previous cycle to finish, no timeout is reported for the buffered next
+request, and after :meth:`Connection.start_next_cycle` its head is timed
+from when its own first byte actually arrived.
+
+
 .. _keepalive-and-pipelining:
 
 Re-using a connection: keep-alive and pipelining
